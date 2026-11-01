@@ -58,6 +58,7 @@ public struct TokenizeResult: Sendable, Equatable {
 
 /// Runs `Lite.tokenize()` (web `Lite.tokenize` + `LiteCardAggregator.tokenize`): refuses what
 /// cannot tokenize, then sends the card exactly as `pay()` does, without authorizing or polling.
+/// Apple Pay tokenizes the same way, with the token its sheet authorized in place of the card.
 ///
 /// A session tokenizes one card. A refused request does not count, so the customer can correct the
 /// card and retry; `reset()` (a new session) allows another. Concurrent calls share the request in
@@ -66,6 +67,8 @@ public struct TokenizeResult: Sendable, Equatable {
 package final class TokenizeCoordinator {
     private var isConsumed = false
     private var inFlight: Task<TokenizeResult, Never>?
+    /// What the request in flight tokenizes. Only a call for the same method shares its result.
+    private var inFlightMethod: PaymentMethod?
     /// Bumped by `reset()`, so a request that outlives its session cannot consume the next one.
     private var generation = 0
 
@@ -75,34 +78,46 @@ package final class TokenizeCoordinator {
     package func reset() {
         inFlight?.cancel()
         inFlight = nil
+        inFlightMethod = nil
         isConsumed = false
         generation += 1
     }
 
-    /// `encrypt` turns the session's public key into the card JWE; it runs only after every
-    /// refusal has passed, so a refused call never reads the card.
+    /// `encrypt` turns the session's public key into the instrument data: the card JWE, or for Apple
+    /// Pay the token, which needs no key. It runs only after every refusal has passed, so a refused
+    /// call never reads the card.
     package func tokenize(
         started: SessionService.StartedSession?,
+        paymentMethod: PaymentMethod = .card,
         storeForFuture: Bool,
         urlSession: URLSession = .shared,
         logHandler: LiteRequestLogHandler? = nil,
         encrypt: @escaping @MainActor (_ publicKey: String) throws -> String
     ) async -> TokenizeResult {
         if let inFlight {
+            // Card fields and Apple Pay share the session's one tokenization, but not each other's
+            // result: an Apple Pay token must not be reported saved when only the card was.
+            guard inFlightMethod == paymentMethod else {
+                return .failure(
+                    TokenizeErrorCode.tokenizeFailed,
+                    "Another card is being saved on this session; wait for it to finish."
+                )
+            }
             return await inFlight.value
         }
         guard let started else {
             return .failure(TokenizeErrorCode.tokenizeFailed, LiteError.notStarted.customerSafeMessage)
         }
-        if let refusal = refusal(for: started.session) {
+        if let refusal = refusal(for: started.session, paymentMethod: paymentMethod) {
             return refusal
         }
-        // `refusal` checked the key is there.
+        // `refusal` checked a card's key is there; Apple Pay needs none.
         let publicKey = started.session.cardPublicKey ?? ""
 
         let task = Task { @MainActor [self] in
             await self.send(
                 started: started,
+                paymentMethod: paymentMethod,
                 publicKey: publicKey,
                 storeForFuture: storeForFuture,
                 urlSession: urlSession,
@@ -111,16 +126,19 @@ package final class TokenizeCoordinator {
             )
         }
         inFlight = task
+        inFlightMethod = paymentMethod
         let result = await task.value
         if inFlight == task {
             inFlight = nil
+            inFlightMethod = nil
         }
         return result
     }
 
     /// Why `tokenize()` cannot start, checked before the card is collected; nil when it can
-    /// (web `LiteSession.refuseTokenize`). A payment session tokenizes inside `pay()`.
-    package func refusal(for session: LiteCheckoutSession) -> TokenizeResult? {
+    /// (web `LiteSession.refuseTokenize`). A payment session tokenizes inside `pay()`. Apple Pay brings
+    /// its own card, so the key and card status checks are for cards only.
+    package func refusal(for session: LiteCheckoutSession, paymentMethod: PaymentMethod = .card) -> TokenizeResult? {
         guard session.isTokenization else {
             return .failure(
                 TokenizeErrorCode.sessionTypeUnsupported,
@@ -133,6 +151,7 @@ package final class TokenizeCoordinator {
                 "This session already tokenized a card; create a new session for another."
             )
         }
+        guard paymentMethod == .card else { return nil }
         // The key is all a tokenization needs; the session may send the card method without a status.
         guard session.cardPublicKey?.isEmpty == false else {
             return .failure(TokenizeErrorCode.cardNotConfigured, "This session has no key to encrypt a card with.")
@@ -146,6 +165,7 @@ package final class TokenizeCoordinator {
 
     private func send(
         started: SessionService.StartedSession,
+        paymentMethod: PaymentMethod,
         publicKey: String,
         storeForFuture: Bool,
         urlSession: URLSession,
@@ -155,11 +175,11 @@ package final class TokenizeCoordinator {
         let generation = self.generation
         do {
             try Task.checkCancellation()
-            let jwe = try encrypt(publicKey)
+            let data = try encrypt(publicKey)
             let service = PaymentService(started: started, urlSession: urlSession, logHandler: logHandler)
             let instrument = try await service.createInstrument(
-                paymentMethod: .card,
-                data: jwe,
+                paymentMethod: paymentMethod,
+                data: data,
                 storeForFuture: storeForFuture
             )
             guard !instrument.id.isEmpty else {

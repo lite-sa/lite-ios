@@ -103,10 +103,10 @@ public final class Lite: ObservableObject {
     @Published public private(set) var isApplePayAvailable = false
 
     /// Session-only check (web checkout `payment_methods?.applePay?.status === 'ACTIVE'`).
-    /// False on a tokenization session, which has nothing to pay.
+    /// On a tokenization session Apple Pay saves the card instead of paying, and `LiteApplePayButton`
+    /// shows only when given `onTokenize`.
     public var isApplePayEnabledInSession: Bool {
-        guard session?.isTokenization != true else { return false }
-        return session?.paymentMethods.applePay?.status == .active
+        session?.paymentMethods.applePay?.status == .active
     }
 
     private let aggregator = LiteCardAggregator()
@@ -335,6 +335,28 @@ public final class Lite: ObservableObject {
                 throw LiteError.fieldsIncomplete(LiteCardAggregator.requiredFields)
             }
             return try aggregator.encrypt(base64WrappedPEMPublicKey: publicKey)
+        }
+    }
+
+    /// Save the card an Apple Pay sheet authorized, without paying, on a tokenization session. Called
+    /// by `LiteApplePayButton` — merchants should use the button, not this method directly. The same
+    /// one-card-per-session rule as `tokenize()` applies.
+    public func tokenizeWithApplePay(tokenJSON: String, storeForFuture: Bool = false) async -> TokenizeResult {
+        guard let method = started?.session.paymentMethods.applePay, method.status == .active else {
+            return TokenizeResult(
+                status: .failure,
+                error: LiteError.applePayNotActive.customerSafeMessage,
+                errorCode: TokenizeErrorCode.tokenizeFailed
+            )
+        }
+        return await tokenizer.tokenize(
+            started: started,
+            paymentMethod: .applePay,
+            storeForFuture: storeForFuture,
+            logHandler: makeLogHandler()
+        ) { _ in
+            guard !tokenJSON.isEmpty else { throw LiteError.decoding("Apple Pay token is required") }
+            return tokenJSON
         }
     }
 

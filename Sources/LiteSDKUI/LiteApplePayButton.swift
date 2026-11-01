@@ -10,37 +10,58 @@ import LiteSDKCore
 /// Renders only when the session has `payment_methods.applePay.status == ACTIVE` **and**
 /// `PKPaymentAuthorizationController.canMakePayments()` (web: `ApplePaySession.canMakePayments()`).
 /// Owns its own payment flow — do not route Apple Pay through `lite.pay()`.
+///
+/// On a tokenization session the sheet saves the card instead of paying, and reports it through
+/// `onTokenize`. Without `onTokenize` the button does not render there, as before tokenization.
 public struct LiteApplePayButton: View {
     @ObservedObject private var lite: Lite
     private let buttonType: PKPaymentButtonType
     private let buttonStyle: PKPaymentButtonStyle
     private let onResult: (Lite.PayResult) -> Void
+    private let onTokenize: ((TokenizeResult) -> Void)?
 
     public init(
         _ lite: Lite,
         type: PKPaymentButtonType = .buy,
         style: PKPaymentButtonStyle = .black,
-        onResult: @escaping (Lite.PayResult) -> Void
+        onResult: @escaping (Lite.PayResult) -> Void,
+        onTokenize: ((TokenizeResult) -> Void)? = nil
     ) {
         self.lite = lite
         self.buttonType = type
         self.buttonStyle = style
         self.onResult = onResult
+        self.onTokenize = onTokenize
     }
 
     public var body: some View {
         // Web `mount()` silently no-ops when `isAvailable()` is false.
-        if lite.isApplePayAvailable {
+        if Self.renders(
+            applePayAvailable: lite.isApplePayAvailable,
+            isTokenization: lite.session?.isTokenization == true,
+            savesCards: onTokenize != nil
+        ) {
             ApplePayButtonRepresentable(
                 lite: lite,
                 buttonType: buttonType,
                 buttonStyle: buttonStyle,
-                onResult: onResult
+                onResult: onResult,
+                onTokenize: onTokenize
             )
             .frame(maxWidth: .infinity)
             .frame(height: LiteTheme.expressButtonHeight)
             .clipShape(RoundedRectangle(cornerRadius: LiteTheme.Radii.express, style: .continuous))
         }
+    }
+}
+
+extension LiteApplePayButton {
+    /// Whether the button shows. On a tokenization session it can only save a card, so it shows
+    /// there only for a merchant listening with `onTokenize`; without one it stays hidden, as it was
+    /// before Apple Pay could save cards.
+    static func renders(applePayAvailable: Bool, isTokenization: Bool, savesCards: Bool) -> Bool {
+        guard applePayAvailable else { return false }
+        return !isTokenization || savesCards
     }
 }
 
@@ -51,9 +72,10 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
     let buttonType: PKPaymentButtonType
     let buttonStyle: PKPaymentButtonStyle
     let onResult: (Lite.PayResult) -> Void
+    let onTokenize: ((TokenizeResult) -> Void)?
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(lite: lite, onResult: onResult)
+        Coordinator(lite: lite, onResult: onResult, onTokenize: onTokenize)
     }
 
     func makeUIView(context: Context) -> PKPaymentButton {
@@ -68,27 +90,47 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: PKPaymentButton, context: Context) {
         context.coordinator.lite = lite
         context.coordinator.onResult = onResult
+        context.coordinator.onTokenize = onTokenize
         uiView.cornerRadius = LiteTheme.Radii.express
     }
 
     final class Coordinator: NSObject, PKPaymentAuthorizationControllerDelegate {
         var lite: Lite
         var onResult: (Lite.PayResult) -> Void
+        var onTokenize: ((TokenizeResult) -> Void)?
         private var controller: PKPaymentAuthorizationController?
+        /// Whether the open sheet saves the card (a tokenization session) rather than paying.
+        private var savesCard = false
+        /// The session the open sheet was opened for. A card it authorizes is saved only to that one,
+        /// not to a session `start(clientSecret:)` put in its place while the sheet was up.
+        private var sheetSessionId: String?
         /// Resumed from `didFinish` after PassKit dismisses — poll/3DS must not start while the sheet is up.
+        /// One per authorization: after a failure the sheet stays open and the customer can try again,
+        /// so several may wait for the same dismissal.
         private var passKitDidFinish = false
-        private var passKitFinishWaiter: CheckedContinuation<Void, Never>?
+        private var passKitFinishWaiters: [CheckedContinuation<Void, Never>] = []
+        /// Counts the open sheet's authorizations. Each waits for the sheet to close, but only the
+        /// latest reports: an earlier one was superseded by the customer trying again.
+        private var authorizations = 0
 
-        init(lite: Lite, onResult: @escaping (Lite.PayResult) -> Void) {
+        init(
+            lite: Lite,
+            onResult: @escaping (Lite.PayResult) -> Void,
+            onTokenize: ((TokenizeResult) -> Void)?
+        ) {
             self.lite = lite
             self.onResult = onResult
+            self.onTokenize = onTokenize
         }
 
         @objc func tapped() {
             guard controller == nil else { return }
             Task { @MainActor in
-                // A tokenization session has nothing to pay: refuse before the Apple Pay sheet opens.
-                if let refusal = lite.paymentUIRefusal {
+                // A tokenization session has nothing to pay: the sheet saves the card, for a merchant
+                // listening with `onTokenize`. Without one, refuse before the Apple Pay sheet opens.
+                savesCard = lite.session?.isTokenization == true
+                sheetSessionId = lite.session?.id
+                if savesCard, onTokenize == nil, let refusal = lite.paymentUIRefusal {
                     onResult(refusal)
                     return
                 }
@@ -98,24 +140,27 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
                     controller.delegate = self
                     self.controller = controller
                     self.passKitDidFinish = false
-                    self.passKitFinishWaiter = nil
+                    self.passKitFinishWaiters = []
+                    self.authorizations = 0
                     let presented = await controller.present()
                     if !presented {
-                        onResult(Lite.PayResult(
-                            status: .failure,
-                            paymentId: nil,
-                            error: "Unable to present Apple Pay"
-                        ))
+                        reportFailure("Unable to present Apple Pay")
                         self.controller = nil
                     }
                 } catch {
-                    onResult(Lite.PayResult(
-                        status: .failure,
-                        paymentId: nil,
-                        error: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                    ))
+                    reportFailure((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
                 }
             }
+        }
+
+        /// The sheet never opened. In save mode that is a save that failed, so it goes to `onTokenize`
+        /// as the merchant listening there expects; otherwise it is a payment that failed.
+        private func reportFailure(_ message: String) {
+            if savesCard, let onTokenize {
+                onTokenize(TokenizeResult(status: .failure, error: message, errorCode: TokenizeErrorCode.tokenizeFailed))
+                return
+            }
+            onResult(Lite.PayResult(status: .failure, paymentId: nil, error: message))
         }
 
         /// Mirrors web `paymentMethodConfig` + `buildApplePayRequest`.
@@ -128,9 +173,6 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
             }
             guard method.status == .active else {
                 throw LiteError.applePayNotActive
-            }
-            guard let amount = session.amount, let currency = session.currency else {
-                throw LiteError.sessionTypeUnsupported
             }
 
             // Web throws if dependencies / merchant_identifier are missing.
@@ -160,9 +202,20 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
             let request = PKPaymentRequest()
             request.merchantIdentifier = merchantId
             request.countryCode = countryCode
-            request.currencyCode = currency
             request.supportedNetworks = networks
             request.merchantCapabilities = Self.merchantCapabilities(from: capabilityStrings)
+
+            if session.isTokenization {
+                // Nothing is due: the sheet only saves the card.
+                request.currencyCode = Self.saveCardCurrency
+                request.paymentSummaryItems = [Self.saveCardSummaryItem()]
+                return request
+            }
+
+            guard let amount = session.amount, let currency = session.currency else {
+                throw LiteError.sessionTypeUnsupported
+            }
+            request.currencyCode = currency
             request.paymentSummaryItems = [
                 PKPaymentSummaryItem(
                     label: "Total",
@@ -171,6 +224,15 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
                 )
             ]
             return request
+        }
+
+        /// A tokenization session has no currency; the sheet still needs one.
+        static let saveCardCurrency = "SAR"
+
+        /// What the sheet shows on a tokenization session, which has no amount: nothing due now, the
+        /// way Apple asks a sheet that only adds a card to show it.
+        static func saveCardSummaryItem() -> PKPaymentSummaryItem {
+            PKPaymentSummaryItem(label: "Save card", amount: .zero, type: .pending)
         }
 
         static func paymentNetworks(from raw: [String]) -> [PKPaymentNetwork] {
@@ -204,9 +266,9 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
                     guard let self else { return }
                     self.controller = nil
                     self.passKitDidFinish = true
-                    let waiter = self.passKitFinishWaiter
-                    self.passKitFinishWaiter = nil
-                    waiter?.resume()
+                    let waiters = self.passKitFinishWaiters
+                    self.passKitFinishWaiters = []
+                    waiters.forEach { $0.resume() }
                 }
             }
         }
@@ -217,6 +279,12 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
             handler completion: @escaping (PKPaymentAuthorizationResult) -> Void
         ) {
             Task { @MainActor in
+                authorizations += 1
+                let attempt = authorizations
+                if savesCard {
+                    await saveCard(payment, attempt: attempt, completion: completion)
+                    return
+                }
                 do {
                     // Web: `JSON.stringify(event.payment.token)` → createInstrument('applePay', …) → pay()
                     let tokenJSON = try Self.tokenJSON(from: payment)
@@ -227,10 +295,11 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
                         ))
                         await self.waitUntilPassKitFinished()
                     }
-                    self.onResult(result)
+                    if self.isLatest(attempt) { self.onResult(result) }
                 } catch {
                     completion(PKPaymentAuthorizationResult(status: .failure, errors: nil))
                     await self.waitUntilPassKitFinished()
+                    guard self.isLatest(attempt) else { return }
                     self.onResult(Lite.PayResult(
                         status: .failure,
                         paymentId: nil,
@@ -240,12 +309,48 @@ private struct ApplePayButtonRepresentable: UIViewRepresentable {
             }
         }
 
+        /// Whether `attempt` is the sheet's last authorization, the one whose result the merchant gets.
+        private func isLatest(_ attempt: Int) -> Bool {
+            attempt == authorizations
+        }
+
+        /// Saves the card the sheet authorized, closes the sheet with the outcome, then reports it once
+        /// the sheet is gone, unless the customer tried again since. Nothing is paid.
+        @MainActor
+        private func saveCard(
+            _ payment: PKPayment,
+            attempt: Int,
+            completion: @escaping (PKPaymentAuthorizationResult) -> Void
+        ) async {
+            let result: TokenizeResult
+            do {
+                if lite.session?.id != sheetSessionId {
+                    result = TokenizeResult(
+                        status: .failure,
+                        error: "The session changed while the Apple Pay sheet was open.",
+                        errorCode: TokenizeErrorCode.tokenizeFailed
+                    )
+                } else {
+                    result = await lite.tokenizeWithApplePay(tokenJSON: try Self.tokenJSON(from: payment))
+                }
+            } catch {
+                result = TokenizeResult(
+                    status: .failure,
+                    error: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription,
+                    errorCode: TokenizeErrorCode.tokenizeFailed
+                )
+            }
+            completion(PKPaymentAuthorizationResult(status: result.isSuccess ? .success : .failure, errors: nil))
+            await waitUntilPassKitFinished()
+            if isLatest(attempt) { onTokenize?(result) }
+        }
+
         private func waitUntilPassKitFinished() async {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 if passKitDidFinish {
                     cont.resume()
                 } else {
-                    passKitFinishWaiter = cont
+                    passKitFinishWaiters.append(cont)
                 }
             }
         }

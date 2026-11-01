@@ -8,7 +8,7 @@ final class TokenizationTests: XCTestCase {
     /// The HOM-3116 create response, with the deprecated `display` and a `metadata` holding the
     /// cardholder name, neither of which may reach the merchant.
     private static let contractResponse = """
-    {"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2026-10-18T10:00:00Z","merchant_id":"merch_123","holder_id":"holder_123","type":"card","payment_method":"card","holder_type":"CUSTOMER","future_usage":"unscheduled_card_on_file","card":{"scheme":"mada","last4":"1234","expiry_month":"03","expiry_year":"2028","bin":"45717360","funding":"debit","issuer":"Saudi National Bank","issuer_country":"SA"},"display":{"scheme":"MADA","last_4":"1234"},"metadata":{"cardholderName":"x"}}
+    {"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2026-10-18T10:00:00Z","merchant_id":"merch_123","holder_id":"holder_123","type":"card","payment_method":"card","holder_type":"CUSTOMER","future_usage":"unscheduled_card_on_file","agreement_id":"agr_123","card":{"scheme":"mada","last4":"1234","expiry_month":"03","expiry_year":"2028","issuer_bin":"457173","funding_source":"debit","issuer_name":"Saudi National Bank","issuer_country":"SA"},"display":{"scheme":"MADA","last_4":"1234"},"metadata":{"cardholderName":"x"}}
     """
 
     private static let tokenizeHref = "https://dev.lite.sa/api/v1/checkout/instruments"
@@ -87,6 +87,37 @@ final class TokenizationTests: XCTestCase {
         XCTAssertEqual(result.errorCode, TokenizeErrorCode.tokenizeFailed)
         XCTAssertEqual(encryptCalls, 0)
         XCTAssertEqual(HTTPStub.requests.count, 0)
+    }
+
+    // MARK: Apple Pay
+
+    func testApplePayTokenizesWithoutACardKey() async throws {
+        // Apple Pay brings its own card: a session without a card key still saves it.
+        HTTPStub.canned = [(201, Self.contractResponse)]
+        let result = await tokenize(TokenizeCoordinator(), started: try started(card: nil), paymentMethod: .applePay)
+
+        XCTAssertEqual(result.status, .success)
+        XCTAssertEqual(HTTPStub.requests.map(\.url), [Self.tokenizeHref])
+        let body = try XCTUnwrap(HTTPStub.requests.first?.json)
+        XCTAssertEqual(body["type"] as? String, "apple_pay")
+        XCTAssertEqual(body["data"] as? String, "JWE.PAYLOAD")
+    }
+
+    func testApplePayIsRefusedOnPaymentSession() async throws {
+        let result = await tokenize(TokenizeCoordinator(), started: try started(type: nil), paymentMethod: .applePay)
+        XCTAssertEqual(result.errorCode, TokenizeErrorCode.sessionTypeUnsupported)
+        XCTAssertEqual(encryptCalls, 0)
+        XCTAssertEqual(HTTPStub.requests.count, 0)
+    }
+
+    func testApplePayAndCardShareTheSessionsOneTokenization() async throws {
+        HTTPStub.canned = [(201, Self.contractResponse)]
+        let coordinator = TokenizeCoordinator()
+        _ = await tokenize(coordinator, started: try started(), paymentMethod: .applePay)
+
+        let card = await tokenize(coordinator, started: try started())
+        XCTAssertEqual(card.errorCode, TokenizeErrorCode.sessionConsumed)
+        XCTAssertEqual(HTTPStub.requests.count, 1)
     }
 
     // MARK: Success
@@ -174,6 +205,31 @@ final class TokenizationTests: XCTestCase {
         XCTAssertEqual(HTTPStub.requests.count, 1)
     }
 
+    func testApplePayDoesNotShareTheCardsRequestInFlight() async throws {
+        // An Apple Pay token must not be reported saved when only the card was.
+        HTTPStub.canned = [(201, Self.contractResponse)]
+        HTTPStub.delay = 0.3
+        let coordinator = TokenizeCoordinator()
+        let started = try started()
+
+        async let card = tokenize(coordinator, started: started)
+        // The card's request is in flight once the stub has seen it.
+        for _ in 0..<200 where HTTPStub.requests.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(HTTPStub.requests.count, 1, "the card's request never started")
+        let applePay = await tokenize(coordinator, started: started, paymentMethod: .applePay)
+        let saved = await card
+
+        XCTAssertEqual(saved.status, .success)
+        XCTAssertEqual(applePay.status, .failure)
+        XCTAssertEqual(applePay.errorCode, TokenizeErrorCode.tokenizeFailed)
+        XCTAssertNil(applePay.instrument)
+        XCTAssertEqual(HTTPStub.requests.count, 1)
+        let body = try XCTUnwrap(HTTPStub.requests.first?.json)
+        XCTAssertEqual(body["type"] as? String, "card")
+    }
+
     // MARK: Failures
 
     func testUnauthorizedIsSessionExpired() async throws {
@@ -244,18 +300,26 @@ final class TokenizationTests: XCTestCase {
             holderId: "holder_123",
             holderType: "CUSTOMER",
             futureUsage: "unscheduled_card_on_file",
+            agreementId: "agr_123",
             card: LiteInstrumentCard(
                 scheme: "mada",
                 last4: "1234",
                 expiryMonth: "03",
                 expiryYear: "2028",
-                bin: "45717360",
-                funding: "debit",
-                issuer: "Saudi National Bank",
+                issuerBin: "457173",
+                fundingSource: "debit",
+                issuerName: "Saudi National Bank",
                 issuerCountry: "SA"
             ),
             paymentMethod: "card"
         ))
+    }
+
+    func testIgnoresTheCardFieldsOldNames() throws {
+        // `funding` and `issuer` were renamed, not aliased: only the new names decode.
+        let instrument = try parse(#"{"id":"i","type":"card","card":{"funding":"credit","issuer":"Al Rajhi Bank"}}"#)
+        XCTAssertNil(instrument.card?.fundingSource)
+        XCTAssertNil(instrument.card?.issuerName)
     }
 
     /// `paymentMethod` stays readable, deprecated, until the next major.
@@ -276,16 +340,16 @@ final class TokenizationTests: XCTestCase {
 
     func testKeepsNullCardFields() throws {
         let instrument = try parse("""
-        {"id":"i","type":"card","future_usage":null,"card":{"scheme":null,"last4":"1234","expiry_month":null,"expiry_year":null,"bin":null,"funding":null,"issuer":null,"issuer_country":null}}
+        {"id":"i","type":"card","future_usage":null,"card":{"scheme":null,"last4":"1234","expiry_month":null,"expiry_year":null,"issuer_bin":null,"funding_source":null,"issuer_name":null,"issuer_country":null}}
         """)
         XCTAssertNil(instrument.futureUsage)
         XCTAssertEqual(instrument.card, LiteInstrumentCard(last4: "1234"))
     }
 
     func testUnknownSchemeAndFundingStillDecode() throws {
-        let instrument = try parse(#"{"id":"i","type":"card","card":{"scheme":"elo","funding":"deferred_debit"}}"#)
+        let instrument = try parse(#"{"id":"i","type":"card","card":{"scheme":"elo","funding_source":"deferred_debit"}}"#)
         XCTAssertEqual(instrument.card?.scheme, "elo")
-        XCTAssertEqual(instrument.card?.funding, "deferred_debit")
+        XCTAssertEqual(instrument.card?.fundingSource, "deferred_debit")
     }
 
     func testDerivesTypeFromLegacyPaymentMethod() throws {
@@ -394,10 +458,12 @@ final class TokenizationTests: XCTestCase {
     private func tokenize(
         _ coordinator: TokenizeCoordinator,
         started: SessionService.StartedSession?,
+        paymentMethod: PaymentMethod = .card,
         storeForFuture: Bool = false
     ) async -> TokenizeResult {
         await coordinator.tokenize(
             started: started,
+            paymentMethod: paymentMethod,
             storeForFuture: storeForFuture,
             urlSession: Self.stubbedURLSession()
         ) { [self] _ in

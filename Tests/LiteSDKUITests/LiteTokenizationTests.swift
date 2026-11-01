@@ -15,7 +15,11 @@ final class LiteTokenizationTests: XCTestCase {
     private static let sessionURL = "https://dev.lite.sa/api/v1/checkout/sessions/sess_tok"
     private static let tokenizeURL = "https://dev.lite.sa/api/v1/checkout/instruments"
     private static let instrumentResponse = """
-    {"id":"inst_tok","type":"card","payment_method":"card","holder_id":"cust_8f3a91","holder_type":"CUSTOMER","card":{"scheme":"visa","last4":"1111","expiry_month":"12","expiry_year":"2030","bin":"411111","funding":null,"issuer":null,"issuer_country":null},"display":{"scheme":"VISA","last_4":"1111"}}
+    {"id":"inst_tok","type":"card","payment_method":"card","holder_id":"cust_8f3a91","holder_type":"CUSTOMER","agreement_id":"agr_tok","card":{"scheme":"visa","last4":"1111","expiry_month":"12","expiry_year":"2030","issuer_bin":"411111","funding_source":"credit","issuer_name":"Test Bank","issuer_country":"SA"},"display":{"scheme":"VISA","last_4":"1111"}}
+    """
+
+    private static let applePayInstrumentResponse = """
+    {"id":"inst_apple","type":"apple_pay","payment_method":"applePay","holder_id":"cust_8f3a91","holder_type":"CUSTOMER"}
     """
 
     private var fields: [LiteCardField] = []
@@ -58,11 +62,66 @@ final class LiteTokenizationTests: XCTestCase {
         XCTAssertEqual(HTTPStub.requests.map(\.url), [Self.sessionURL, Self.tokenizeURL])
     }
 
-    func testTokenizationSessionOffersNoStoredInstrumentsOrApplePay() async throws {
+    func testTokenizationSessionOffersNoStoredInstrumentsButOffersApplePay() async throws {
         let lite = try await started(tokenizationSession())
         XCTAssertEqual(lite.getStoredInstruments(), [])
-        XCTAssertFalse(lite.isApplePayEnabledInSession)
-        XCTAssertFalse(lite.isApplePayAvailable)
+        // Apple Pay saves the card there instead of paying.
+        XCTAssertTrue(lite.isApplePayEnabledInSession)
+    }
+
+    // MARK: Apple Pay saves the card
+
+    func testApplePayButtonShowsOnATokenizationSessionOnlyWithOnTokenize() {
+        // Hidden without `onTokenize`, as before Apple Pay could save cards: a merchant upgrading
+        // doesn't get a button that can only fail.
+        XCTAssertFalse(LiteApplePayButton.renders(applePayAvailable: true, isTokenization: true, savesCards: false))
+        XCTAssertTrue(LiteApplePayButton.renders(applePayAvailable: true, isTokenization: true, savesCards: true))
+        // A payment session shows it either way; a device that can't pay never does.
+        XCTAssertTrue(LiteApplePayButton.renders(applePayAvailable: true, isTokenization: false, savesCards: false))
+        XCTAssertTrue(LiteApplePayButton.renders(applePayAvailable: true, isTokenization: false, savesCards: true))
+        XCTAssertFalse(LiteApplePayButton.renders(applePayAvailable: false, isTokenization: true, savesCards: true))
+        XCTAssertFalse(LiteApplePayButton.renders(applePayAvailable: false, isTokenization: false, savesCards: false))
+    }
+
+    func testApplePaySavesTheCardWithoutPaying() async throws {
+        let lite = try await started(tokenizationSession())
+        HTTPStub.canned.append((201, Self.applePayInstrumentResponse))
+
+        let result = await lite.tokenizeWithApplePay(tokenJSON: #"{"paymentData":{}}"#)
+
+        XCTAssertEqual(result.status, .success)
+        XCTAssertEqual(result.instrument?.id, "inst_apple")
+        XCTAssertEqual(result.instrument?.type, .applePay)
+        // Session, then tokenize: no authorize, no poll.
+        XCTAssertEqual(HTTPStub.requests.map(\.url), [Self.sessionURL, Self.tokenizeURL])
+        let body = try XCTUnwrap(HTTPStub.requests.last?.json)
+        XCTAssertEqual(body["type"] as? String, "apple_pay")
+        XCTAssertEqual(body["data"] as? String, #"{"paymentData":{}}"#)
+        XCTAssertNil(lite.lastPayResult)
+    }
+
+    func testApplePayAndTheCardFieldsSaveOneCardPerSession() async throws {
+        let lite = try await started(tokenizationSession())
+        HTTPStub.canned.append((201, Self.applePayInstrumentResponse))
+        _ = await lite.tokenizeWithApplePay(tokenJSON: #"{"paymentData":{}}"#)
+        try await fillCard(lite)
+
+        let card = await lite.tokenize()
+        let again = await lite.tokenizeWithApplePay(tokenJSON: #"{"paymentData":{}}"#)
+
+        XCTAssertEqual(card.errorCode, TokenizeErrorCode.sessionConsumed)
+        XCTAssertEqual(again.errorCode, TokenizeErrorCode.sessionConsumed)
+        XCTAssertEqual(HTTPStub.requests.map(\.url), [Self.sessionURL, Self.tokenizeURL])
+    }
+
+    func testApplePaySavesNothingWhereTheSessionDoesNotOfferIt() async throws {
+        let lite = try await started(tokenizationSessionWithoutCardStatus())
+
+        let result = await lite.tokenizeWithApplePay(tokenJSON: #"{"paymentData":{}}"#)
+
+        XCTAssertEqual(result.status, .failure)
+        XCTAssertEqual(result.errorCode, TokenizeErrorCode.tokenizeFailed)
+        XCTAssertEqual(HTTPStub.requests.map(\.url), [Self.sessionURL])
     }
 
     // MARK: Paying is refused
@@ -242,7 +301,10 @@ final class LiteTokenizationTests: XCTestCase {
         XCTAssertEqual(saved.status, .success)
         XCTAssertEqual(saved.instrument?.id, "inst_tok")
         XCTAssertEqual(saved.instrument?.card?.last4, "1111")
-        XCTAssertNil(saved.instrument?.card?.funding)
+        XCTAssertEqual(saved.instrument?.agreementId, "agr_tok")
+        XCTAssertEqual(saved.instrument?.card?.issuerBin, "411111")
+        XCTAssertEqual(saved.instrument?.card?.fundingSource, "credit")
+        XCTAssertEqual(saved.instrument?.card?.issuerName, "Test Bank")
         XCTAssertNil(lite.lastPayResult, "tokenizing is not a payment")
 
         // Only the tokenize POST: never authorize, never poll.

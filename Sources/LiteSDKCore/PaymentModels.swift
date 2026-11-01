@@ -126,6 +126,7 @@ struct CreatedInstrument: Decodable {
     let holderId: String?
     let holderType: String?
     let futureUsage: String?
+    let agreementId: String?
     let card: LiteInstrumentCard?
 
     enum CodingKeys: String, CodingKey {
@@ -137,6 +138,7 @@ struct CreatedInstrument: Decodable {
         case holderId = "holder_id"
         case holderType = "holder_type"
         case futureUsage = "future_usage"
+        case agreementId = "agreement_id"
     }
 
     /// Only `id` is required. By the time this decodes the instrument exists, so a field of an
@@ -152,6 +154,7 @@ struct CreatedInstrument: Decodable {
         holderId = try? container.decodeIfPresent(String.self, forKey: .holderId)
         holderType = try? container.decodeIfPresent(String.self, forKey: .holderType)
         futureUsage = try? container.decodeIfPresent(String.self, forKey: .futureUsage)
+        agreementId = try? container.decodeIfPresent(String.self, forKey: .agreementId)
         card = try? container.decodeIfPresent(LiteInstrumentCard.self, forKey: .card)
     }
 }
@@ -172,6 +175,8 @@ public struct LiteInstrument: Sendable, Equatable {
     public let holderType: String?
     /// Set for an instrument kept for later payments (e.g. `unscheduled_card_on_file`); nil when single use.
     public let futureUsage: String?
+    /// The API's `agreement_id` for this instrument; nil when it sent none.
+    public let agreementId: String?
     /// The card and its BIN details. Nil for instruments that aren't card-backed, and from
     /// deployments that predate it.
     public let card: LiteInstrumentCard?
@@ -189,6 +194,7 @@ public struct LiteInstrument: Sendable, Equatable {
         holderId: String? = nil,
         holderType: String? = nil,
         futureUsage: String? = nil,
+        agreementId: String? = nil,
         card: LiteInstrumentCard? = nil,
         paymentMethod: String? = nil
     ) {
@@ -199,6 +205,7 @@ public struct LiteInstrument: Sendable, Equatable {
         self.holderId = holderId
         self.holderType = holderType
         self.futureUsage = futureUsage
+        self.agreementId = agreementId
         self.card = card
         self.legacyPaymentMethod = paymentMethod
     }
@@ -224,6 +231,7 @@ public struct LiteInstrument: Sendable, Equatable {
             holderId: created.holderId,
             holderType: created.holderType,
             futureUsage: created.futureUsage,
+            agreementId: created.agreementId,
             card: created.card,
             paymentMethod: legacyMethod
         )
@@ -242,19 +250,22 @@ public struct LiteInstrumentCard: Decodable, Sendable, Equatable {
     public let expiryMonth: String?
     /// Four digits, e.g. `"2028"`.
     public let expiryYear: String?
-    /// 6 or 8 digits.
-    public let bin: String?
+    /// The API's `issuer_bin`; nil when it sent none.
+    public let issuerBin: String?
     /// `credit`, `debit`, `prepaid` or `charge`.
-    public let funding: String?
+    public let fundingSource: String?
     /// The issuing bank's name.
-    public let issuer: String?
+    public let issuerName: String?
     /// ISO 3166-1 alpha-2, e.g. `SA`.
     public let issuerCountry: String?
 
     enum CodingKeys: String, CodingKey {
-        case scheme, last4, bin, funding, issuer
+        case scheme, last4
         case expiryMonth = "expiry_month"
         case expiryYear = "expiry_year"
+        case issuerBin = "issuer_bin"
+        case fundingSource = "funding_source"
+        case issuerName = "issuer_name"
         case issuerCountry = "issuer_country"
     }
 
@@ -263,18 +274,18 @@ public struct LiteInstrumentCard: Decodable, Sendable, Equatable {
         last4: String? = nil,
         expiryMonth: String? = nil,
         expiryYear: String? = nil,
-        bin: String? = nil,
-        funding: String? = nil,
-        issuer: String? = nil,
+        issuerBin: String? = nil,
+        fundingSource: String? = nil,
+        issuerName: String? = nil,
         issuerCountry: String? = nil
     ) {
         self.scheme = scheme
         self.last4 = last4
         self.expiryMonth = expiryMonth
         self.expiryYear = expiryYear
-        self.bin = bin
-        self.funding = funding
-        self.issuer = issuer
+        self.issuerBin = issuerBin
+        self.fundingSource = fundingSource
+        self.issuerName = issuerName
         self.issuerCountry = issuerCountry
     }
 }
