@@ -91,7 +91,10 @@ public struct PaymentService {
 
                 if PaymentStatus.finalStatuses.contains(status) {
                     let error = status == .unknown ? PaymentStatus.unknownStatusMessage : nil
-                    return PaymentPollingResult(status: status.operationStatus, payment: response, error: error)
+                    let final = status.operationStatus == .failure
+                        ? await withOperations(response, href: payment.href)
+                        : response
+                    return PaymentPollingResult(status: status.operationStatus, payment: final, error: error)
                 }
 
                 if status == .requiresAction || status == .pending,
@@ -115,6 +118,20 @@ public struct PaymentService {
             status: .processing,
             error: Self.paymentNotCompletedError(lastError: lastError)
         )
+    }
+
+    /// A failed payment read once more with its operations, so it says why in
+    /// `operations[].reason` and the merchant need not ask their server. Only then: asking on every
+    /// poll would cost the API an extra query per poll. The failure stands without them if that
+    /// read fails.
+    private func withOperations(_ response: PaymentResponse, href: String) async -> PaymentResponse {
+        let read = try? await http.get(
+            urlString: PaymentResponse.withOperations(href),
+            bearer: clientSecret,
+            as: PaymentResponse.self
+        )
+        guard let read, read.payment.id == response.payment.id else { return response }
+        return read
     }
 
     private static let paymentNotCompletedMessage =

@@ -214,14 +214,48 @@ public enum SessionService {
                     error: CheckoutSessionStatus.alreadyCompletedMessage
                 )
             }
+            let paymentId = payment.id.isEmpty ? nil : payment.id
+            guard payment.status.operationStatus == .failure else {
+                return .terminal(
+                    status: .failure,
+                    paymentId: paymentId,
+                    error: CheckoutSessionStatus.sessionFailedMessage
+                )
+            }
+            // A declined payment: read it once more for the operations that say why, as the poll
+            // does. `error` stays nil on a decline, as on a polled one.
+            let operations = await failedPaymentOperations(
+                started: started,
+                paymentId: payment.id,
+                urlSession: urlSession,
+                logHandler: logHandler
+            )
             return .terminal(
                 status: .failure,
-                paymentId: payment.id.isEmpty ? nil : payment.id,
-                error: payment.status == .unknown
-                    ? PaymentStatus.unknownStatusMessage
-                    : CheckoutSessionStatus.sessionFailedMessage
+                paymentId: paymentId,
+                error: payment.status == .unknown ? PaymentStatus.unknownStatusMessage : nil,
+                operations: operations
             )
         }
+    }
+
+    /// The operations of a failed payment, or none when they can't be read: they only explain the
+    /// failure, so reading them never changes the result.
+    private static func failedPaymentOperations(
+        started: StartedSession,
+        paymentId: String,
+        urlSession: URLSession,
+        logHandler: LiteRequestLogHandler?
+    ) async -> [PaymentOperation] {
+        guard let payment = started.session.links.payment else { return [] }
+        let http = LiteHTTP(urlSession: urlSession, logHandler: logHandler)
+        let read = try? await http.get(
+            urlString: PaymentResponse.withOperations(payment.href),
+            bearer: started.clientSecret,
+            as: PaymentResponse.self
+        )
+        guard let read, read.payment.id == paymentId else { return [] }
+        return read.payment.operations ?? []
     }
 
     private static func openedCheckoutFailureMessage(_ error: Error) -> String {
@@ -249,5 +283,11 @@ public enum SessionService {
 /// Result of gating a fetched checkout session (Android `OpenedCheckout`).
 package enum OpenedCheckout: Equatable {
     case showForm
-    case terminal(status: PaymentOperationStatus, paymentId: String?, error: String?)
+    /// `operations` explain a declined payment; empty on any other result.
+    case terminal(
+        status: PaymentOperationStatus,
+        paymentId: String?,
+        error: String?,
+        operations: [PaymentOperation] = []
+    )
 }

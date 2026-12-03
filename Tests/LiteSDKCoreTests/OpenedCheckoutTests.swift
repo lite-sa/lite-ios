@@ -54,7 +54,60 @@ final class OpenedCheckoutTests: XCTestCase {
             )
         )
         XCTAssertEqual(HTTPStub.requests.count, 1)
-        XCTAssertTrue(HTTPStub.requests[0].url.hasSuffix("/payment"))
+        XCTAssertEqual(HTTPStub.requests[0].url, try paymentLink())
+    }
+
+    func testPollReturnsTheOperationThatSaysWhyThePaymentFailed() async throws {
+        HTTPStub.reset()
+        HTTPStub.canned = [(200, #"{"payment":{"id":"pay_1","status":"FAILED"}}"#), (200, """
+        {
+          "payment": {
+            "id": "pay_1",
+            "status": "FAILED",
+            "operations": [{
+              "id": "op_1", "payment_id": "pay_1", "operation_type": "AUTHORIZE", "status": "FAILURE",
+              "amount": 1050, "currency": "SAR", "reason": "Authorization declined",
+              "connector_response_code": "05", "connector_response_message": "Do not honour",
+              "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-01T10:00:01Z"
+            }]
+          }
+        }
+        """)]
+        let service = PaymentService(started: try startedSession(status: "pending"), urlSession: Self.stubbedURLSession())
+
+        let result = try await service.pollPayment(handledActions: [])
+
+        XCTAssertEqual(result.status, .failure)
+        XCTAssertEqual(HTTPStub.requests.map(\.url), [try paymentLink(), try paymentLink() + "?include=operations"])
+        let operation = try XCTUnwrap(result.payment?.payment.operations?.first)
+        XCTAssertEqual(operation.operationType, .authorize)
+        XCTAssertEqual(operation.status, .failure)
+        XCTAssertEqual(operation.reason, "Authorization declined")
+        XCTAssertEqual(operation.connectorResponseCode, "05")
+        XCTAssertEqual(operation.connectorResponseMessage, "Do not honour")
+    }
+
+    func testPollNeverAsksForAPaidPaymentsOperations() async throws {
+        HTTPStub.reset()
+        HTTPStub.canned = [(200, #"{"payment":{"id":"pay_1","status":"CAPTURED"}}"#)]
+        let service = PaymentService(started: try startedSession(status: "pending"), urlSession: Self.stubbedURLSession())
+
+        let result = try await service.pollPayment(handledActions: [])
+
+        XCTAssertEqual(result.status, .success)
+        XCTAssertEqual(HTTPStub.requests.map(\.url), [try paymentLink()])
+    }
+
+    func testPollStillReturnsTheFailureWhenItsOperationsCannotBeRead() async throws {
+        HTTPStub.reset()
+        HTTPStub.canned = [(200, #"{"payment":{"id":"pay_1","status":"FAILED"}}"#), (500, "{}")]
+        let service = PaymentService(started: try startedSession(status: "pending"), urlSession: Self.stubbedURLSession())
+
+        let result = try await service.pollPayment(handledActions: [])
+
+        XCTAssertEqual(result.status, .failure)
+        XCTAssertEqual(result.payment?.payment.id, "pay_1")
+        XCTAssertNil(result.payment?.payment.operations)
     }
 
     func testClassifyCompletedAuthorizedIsAlreadyPaid() async throws {
@@ -71,23 +124,36 @@ final class OpenedCheckoutTests: XCTestCase {
         )
     }
 
-    func testClassifyCompletedFailedPaymentIsError() async throws {
+    func testClassifyCompletedFailedPaymentSaysWhyItWasDeclined() async throws {
         HTTPStub.reset()
-        HTTPStub.canned = [(200, #"{"payment":{"id":"pay_1","status":"FAILED"}}"#)]
+        HTTPStub.canned = [(200, #"{"payment":{"id":"pay_1","status":"FAILED"}}"#), (200, """
+        {"payment":{"id":"pay_1","status":"FAILED","operations":[{"id":"op_1","operation_type":"AUTHORIZE",
+          "status":"FAILURE","amount":1050,"currency":"SAR","reason":"Authorization declined",
+          "connector_response_code":"05"}]}}
+        """)]
         let opened = try await classify("completed")
-        XCTAssertEqual(
-            opened,
-            .terminal(
-                status: .failure,
-                paymentId: "pay_1",
-                error: CheckoutSessionStatus.sessionFailedMessage
-            )
-        )
+
+        guard case let .terminal(status, paymentId, error, operations) = opened else {
+            return XCTFail("expected a terminal result, got \(opened)")
+        }
+        XCTAssertEqual(status, .failure)
+        XCTAssertEqual(paymentId, "pay_1")
+        XCTAssertNil(error)
+        XCTAssertEqual(operations.map(\.reason), ["Authorization declined"])
+        XCTAssertEqual(operations.map(\.connectorResponseCode), ["05"])
+        XCTAssertEqual(HTTPStub.requests.map(\.url), [try paymentLink(), try paymentLink() + "?include=operations"])
+    }
+
+    func testClassifyCompletedFailedPaymentWhoseOperationsCannotBeReadIsStillAFailure() async throws {
+        HTTPStub.reset()
+        HTTPStub.canned = [(200, #"{"payment":{"id":"pay_1","status":"FAILED"}}"#), (500, "{}")]
+        let opened = try await classify("completed")
+        XCTAssertEqual(opened, .terminal(status: .failure, paymentId: "pay_1", error: nil))
     }
 
     func testClassifyCompletedUnknownPaymentStatus() async throws {
         HTTPStub.reset()
-        HTTPStub.canned = [(200, #"{"payment":{"id":"pay_1","status":"NOT_A_REAL_STATUS"}}"#)]
+        HTTPStub.canned = [(200, #"{"payment":{"id":"pay_1","status":"NOT_A_REAL_STATUS"}}"#), (500, "{}")]
         let opened = try await classify("completed")
         XCTAssertEqual(
             opened,
@@ -112,7 +178,7 @@ final class OpenedCheckoutTests: XCTestCase {
             )
         )
         XCTAssertEqual(HTTPStub.requests.count, 1)
-        XCTAssertTrue(HTTPStub.requests[0].url.hasSuffix("/payment"))
+        XCTAssertEqual(HTTPStub.requests[0].url, try paymentLink())
     }
 
     func testClassifyTokenizationSessionSkipsStatusBranch() async throws {
@@ -159,6 +225,11 @@ final class OpenedCheckoutTests: XCTestCase {
             // expected
         }
         XCTAssertEqual(HTTPStub.requests.count, 0)
+    }
+
+    /// The fixture's payment link.
+    private func paymentLink() throws -> String {
+        try XCTUnwrap(startedSession(status: "pending").session.links.payment?.href)
     }
 
     private func classify(_ sessionStatus: String, type: String? = nil) async throws -> OpenedCheckout {

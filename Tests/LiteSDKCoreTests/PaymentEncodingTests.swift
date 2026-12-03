@@ -98,6 +98,25 @@ final class PaymentEncodingTests: XCTestCase {
         XCTAssertEqual(response.nextAction?.redirect?.url, "https://acs/challenge")
     }
 
+    func testOperationsTheSDKCannotReadDoNotFailThePayment() throws {
+        let json = """
+        { "payment": { "id": "pay_1", "status": "FAILED", "operations": [{ "id": "op_1" }] } }
+        """
+        let response = try JSONDecoder().decode(PaymentResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.payment.status, .failed)
+        XCTAssertNil(response.payment.operations)
+    }
+
+    func testOperationKeepsATypeAndStatusTheSDKDoesNotKnow() throws {
+        let json = """
+        { "id": "op_1", "operation_type": "INCREMENT", "status": "QUEUED", "amount": 1, "currency": "SAR" }
+        """
+        let operation = try JSONDecoder().decode(PaymentOperation.self, from: Data(json.utf8))
+        XCTAssertEqual(operation.operationType, .unknown("INCREMENT"))
+        XCTAssertEqual(operation.status.rawValue, "QUEUED")
+        XCTAssertNil(operation.reason)
+    }
+
     func testUnknownPaymentStatusIsTerminalFailure() throws {
         let json = """
         {

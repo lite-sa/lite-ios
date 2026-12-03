@@ -183,6 +183,61 @@ final class LiteTokenizationTests: XCTestCase {
         XCTAssertEqual(HTTPStub.requests.map(\.url), [Self.sessionURL])
     }
 
+    func testDeclinedPaymentResultCarriesTheOperationThatSaysWhy() async throws {
+        let lite = try await started(paymentSession())
+        try await fillCard(lite)
+        HTTPStub.canned += [
+            (201, #"{"id":"inst_pay","payment_method":"card"}"#),
+            (200, #"{"payment":{"id":"pay_1","status":"CREATED"}}"#),
+            (200, #"{"payment":{"id":"pay_1","status":"FAILED"}}"#),
+            (200, #"""
+            {"payment":{"id":"pay_1","status":"FAILED","operations":[{"id":"op_1","operation_type":"AUTHORIZE",
+            "status":"FAILURE","amount":1050,"currency":"SAR","reason":"Authorization declined",
+            "connector_response_code":"05","connector_response_message":"Do not honour"}]}}
+            """#),
+            (200, paymentSession()),
+        ]
+
+        let result = await lite.pay()
+
+        XCTAssertEqual(result.status, .failure)
+        let operation = try XCTUnwrap(result.operations.first)
+        XCTAssertEqual(result.operations.count, 1)
+        XCTAssertEqual(operation.id, "op_1")
+        XCTAssertEqual(operation.operationType, .authorize)
+        XCTAssertEqual(operation.status, .failure)
+        XCTAssertEqual(operation.amount, 1050)
+        XCTAssertEqual(operation.reason, "Authorization declined")
+        XCTAssertEqual(operation.connectorResponseCode, "05")
+        XCTAssertEqual(operation.connectorResponseMessage, "Do not honour")
+        XCTAssertEqual(result.failureReason, "Authorization declined")
+        XCTAssertEqual(result.failureCode, "05")
+        XCTAssertNil(result.error)
+    }
+
+    func testPayResultSaysWhyFromTheLatestFailedOperation() throws {
+        let operations = try JSONDecoder().decode([PaymentOperation].self, from: Data(#"""
+        [{"id":"op_1","operation_type":"AUTHORIZE","status":"FAILURE","amount":1050,"currency":"SAR",
+          "reason":"Authorization declined","connector_response_code":"05"},
+         {"id":"op_2","operation_type":"AUTHORIZE","status":"SUCCESS","amount":1050,"currency":"SAR",
+          "connector_response_code":"00"},
+         {"id":"op_3","operation_type":"CAPTURE","status":"FAILURE","amount":1050,"currency":"SAR",
+          "reason":"Capture declined","connector_response_code":"91"}]
+        """#.utf8))
+
+        let result = Lite.PayResult(status: .failure, paymentId: "pay_1", error: nil, operations: operations)
+
+        XCTAssertEqual(result.failureReason, "Capture declined")
+        XCTAssertEqual(result.failureCode, "91")
+    }
+
+    func testPayResultWithoutAFailedOperationSaysNothing() {
+        let result = Lite.PayResult(status: .failure, paymentId: "pay_1", error: "Payment not completed")
+
+        XCTAssertNil(result.failureReason)
+        XCTAssertNil(result.failureCode)
+    }
+
     func testPaymentSessionStillPays() async throws {
         let lite = try await started(paymentSession())
         try await fillCard(lite)
@@ -195,11 +250,12 @@ final class LiteTokenizationTests: XCTestCase {
         let result = await lite.pay()
         XCTAssertEqual(result.status, .success)
         XCTAssertEqual(result.paymentId, "pay_1")
+        let paymentLink = try XCTUnwrap(lite.session?.links.payment?.href)
         XCTAssertEqual(HTTPStub.requests.map(\.url), [
             Self.sessionURL,
             Self.tokenizeURL,
             "https://dev.lite.sa/api/v1/authorize",
-            "https://dev.lite.sa/api/v1/payment",
+            paymentLink,
             Self.sessionURL,
         ])
         XCTAssertEqual(HTTPStub.requests[1].json?["type"] as? String, "card")

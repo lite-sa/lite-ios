@@ -38,8 +38,20 @@ public final class Lite: ObservableObject {
     public struct PayResult: Sendable, Equatable {
         public let status: PaymentOperationStatus
         public let paymentId: String?
+        /// SDK-side failure text: the API refused the request, polling ran out, a 3DS challenge
+        /// failed. Nil when the payment itself was declined; `failureReason` says why then.
         public let error: String?
+        /// Lite's code for `error`: the API's error code, or one of the SDK's own.
         public let errorCode: String?
+        /// Why the payment was declined (e.g. `Authorization declined`): the `reason` of its latest
+        /// failed operation. Set only on a failed payment whose operations say why. Not customer copy.
+        public let failureReason: String?
+        /// The gateway's response code for that failed operation, such as an issuer decline code (`05`).
+        public let failureCode: String?
+        /// On a failed payment, each step the API took on it, oldest first: authorize, then
+        /// capture. The failed operation's `reason` says why (e.g. `Authorization declined`).
+        /// Empty on any other result: the SDK reads them only when a payment fails.
+        public let operations: [PaymentOperation]
         public var isSuccess: Bool { status == .success }
         public var isCancelled: Bool { status == .cancelled }
         public var isAlreadyCompleted: Bool { status == .alreadyCompleted }
@@ -48,12 +60,17 @@ public final class Lite: ObservableObject {
             status: PaymentOperationStatus,
             paymentId: String?,
             error: String?,
-            errorCode: String? = nil
+            errorCode: String? = nil,
+            operations: [PaymentOperation] = []
         ) {
             self.status = status
             self.paymentId = paymentId
             self.error = error
             self.errorCode = errorCode
+            self.operations = operations
+            let failed = operations.last { $0.status == .failure }
+            self.failureReason = failed?.reason
+            self.failureCode = failed?.connectorResponseCode
         }
     }
 
@@ -211,8 +228,13 @@ public final class Lite: ObservableObject {
                 started: started,
                 logHandler: makeLogHandler()
             )
-            if case let .terminal(status, paymentId, error) = opened {
-                lastPayResult = PayResult(status: status, paymentId: paymentId, error: error)
+            if case let .terminal(status, paymentId, error, operations) = opened {
+                lastPayResult = PayResult(
+                    status: status,
+                    paymentId: paymentId,
+                    error: error,
+                    operations: operations
+                )
             }
             phase = .ready
         } catch is CancellationError {
@@ -579,7 +601,8 @@ public final class Lite: ObservableObject {
         let payResult = PayResult(
             status: result.status,
             paymentId: result.payment?.payment.id,
-            error: result.error
+            error: result.error,
+            operations: result.payment?.payment.operations ?? []
         )
         lastPayResult = payResult
         if payResult.isSuccess {

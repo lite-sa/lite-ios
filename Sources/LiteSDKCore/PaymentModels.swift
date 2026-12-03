@@ -304,10 +304,31 @@ public struct PaymentResponse: Decodable, Sendable {
         public let id: String
         public let status: PaymentStatus
         public let merchantReference: String?
+        /// Each step the API took on the payment, oldest first: authorize, then capture.
+        public let operations: [PaymentOperation]?
         enum CodingKeys: String, CodingKey {
-            case id, status
+            case id, status, operations
             case merchantReference = "merchant_reference"
         }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            status = try c.decode(PaymentStatus.self, forKey: .status)
+            merchantReference = try c.decodeIfPresent(String.self, forKey: .merchantReference)
+            // Only extra detail: operations the SDK can't read must not fail the payment's status.
+            operations = try? c.decodeIfPresent([PaymentOperation].self, forKey: .operations)
+        }
+    }
+
+    /// `href` asking for the payment's operations too, so a failed payment says why
+    /// (`include=operations`).
+    static func withOperations(_ href: String) -> String {
+        guard var components = URLComponents(string: href) else { return href }
+        var items = components.queryItems ?? []
+        items.append(URLQueryItem(name: "include", value: "operations"))
+        components.queryItems = items
+        return components.string ?? href
     }
 
     public struct NextAction: Decodable, Sendable {
@@ -317,6 +338,104 @@ public struct PaymentResponse: Decodable, Sendable {
     public struct Redirect: Decodable, Sendable {
         public let method: String
         public let url: String
+    }
+}
+
+/// One step the API took on a payment, such as authorizing or capturing it (web `PaymentOperation`).
+/// A `.failure` says why in `reason` (e.g. `Authorization declined`) and, when the gateway answered,
+/// in its own `connectorResponseCode` and `connectorResponseMessage`.
+public struct PaymentOperation: Decodable, Sendable, Equatable {
+    /// What the operation did. A payment the SDK starts has an `.authorize`, then a `.capture`.
+    public enum OperationType: Sendable, Equatable {
+        case authorize, capture, extendAuthorization, refund, void, reverse
+        /// A type this SDK version doesn't know; `rawValue` keeps the wire value.
+        case unknown(String)
+
+        public init(rawValue: String) {
+            switch rawValue {
+            case "AUTHORIZE": self = .authorize
+            case "CAPTURE": self = .capture
+            case "EXTEND_AUTHORIZATION": self = .extendAuthorization
+            case "REFUND": self = .refund
+            case "VOID": self = .void
+            case "REVERSE": self = .reverse
+            default: self = .unknown(rawValue)
+            }
+        }
+
+        public var rawValue: String {
+            switch self {
+            case .authorize: return "AUTHORIZE"
+            case .capture: return "CAPTURE"
+            case .extendAuthorization: return "EXTEND_AUTHORIZATION"
+            case .refund: return "REFUND"
+            case .void: return "VOID"
+            case .reverse: return "REVERSE"
+            case let .unknown(value): return value
+            }
+        }
+    }
+
+    public enum Status: Sendable, Equatable {
+        case pending, success, failure
+        /// A status this SDK version doesn't know; `rawValue` keeps the wire value.
+        case unknown(String)
+
+        public init(rawValue: String) {
+            switch rawValue {
+            case "PENDING": self = .pending
+            case "SUCCESS": self = .success
+            case "FAILURE": self = .failure
+            default: self = .unknown(rawValue)
+            }
+        }
+
+        public var rawValue: String {
+            switch self {
+            case .pending: return "PENDING"
+            case .success: return "SUCCESS"
+            case .failure: return "FAILURE"
+            case let .unknown(value): return value
+            }
+        }
+    }
+
+    public let id: String
+    public let operationType: OperationType
+    public let status: Status
+    /// In minor units.
+    public let amount: Int
+    public let currency: String
+    /// Why the operation failed.
+    public let reason: String?
+    /// The gateway's response code, such as an issuer decline code.
+    public let connectorResponseCode: String?
+    /// The gateway's response message.
+    public let connectorResponseMessage: String?
+    public let createdAt: String?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, status, amount, currency, reason
+        case operationType = "operation_type"
+        case connectorResponseCode = "connector_response_code"
+        case connectorResponseMessage = "connector_response_message"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        operationType = OperationType(rawValue: try c.decode(String.self, forKey: .operationType))
+        status = Status(rawValue: try c.decode(String.self, forKey: .status))
+        amount = try c.decode(Int.self, forKey: .amount)
+        currency = try c.decode(String.self, forKey: .currency)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        connectorResponseCode = try c.decodeIfPresent(String.self, forKey: .connectorResponseCode)
+        connectorResponseMessage = try c.decodeIfPresent(String.self, forKey: .connectorResponseMessage)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 }
 
