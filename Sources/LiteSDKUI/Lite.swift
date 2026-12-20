@@ -560,10 +560,7 @@ public final class Lite: ObservableObject {
 
     private func authorizePayment(instrumentId: String, service: PaymentService) async throws {
         try Task.checkCancellation()
-        var device = DeviceInfo.collect()
-        device.ip = await PublicIPService.fetchPublicIP(logHandler: makeLogHandler())
-        try Task.checkCancellation()
-        _ = try await service.authorize(instrumentId: instrumentId, device: device)
+        _ = try await service.authorize(instrumentId: instrumentId, device: DeviceInfo.collect())
     }
 
     private func pollAndPresentThreeDS(service: PaymentService) async throws -> PayResult {

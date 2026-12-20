@@ -78,6 +78,8 @@ final class PaymentEncodingTests: XCTestCase {
         XCTAssertEqual(customer?["phone_country_code"] as? String, "+966")
 
         let dev = obj["device"] as? [String: Any]
+        // The API derives the IP from the request; the SDK must not send one.
+        XCTAssertNil(dev?["ip"])
         XCTAssertEqual(dev?["java_script_enabled"] as? Bool, true)
         XCTAssertEqual(dev?["screen_height"] as? Int, 2556)
         XCTAssertEqual(dev?["device_fingerprint"] as? String, "IDFV-XYZ")

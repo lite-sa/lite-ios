@@ -66,7 +66,6 @@ struct LitePaymentRequest: Encodable {
 /// closest native-derived values (DESIGN §5.8 / open decision #1 — the backend may accept a
 /// different native shape later).
 public struct Device: Encodable, Sendable {
-    public var ip: String?
     public var userAgent: String
     public var acceptHeader: String
     public var language: String
@@ -81,7 +80,6 @@ public struct Device: Encodable, Sendable {
     public var deviceData: [String: String]
 
     public init(
-        ip: String? = nil,
         userAgent: String,
         acceptHeader: String,
         language: String,
@@ -94,7 +92,6 @@ public struct Device: Encodable, Sendable {
         deviceFingerprint: String? = nil,
         deviceData: [String: String] = [:]
     ) {
-        self.ip = ip
         self.userAgent = userAgent
         self.acceptHeader = acceptHeader
         self.language = language
